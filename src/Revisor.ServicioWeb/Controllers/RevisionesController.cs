@@ -9,24 +9,31 @@ namespace Revisor.ServicioWeb.Controllers
     // Capa de presentación: solo recibe HTTP, llama al Orquestador y traduce errores a códigos HTTP.
     [ApiController]
     [Route("api/revisiones")]
-
-    public class RevisionesController:ControllerBase
+    public class RevisionesController : ControllerBase
     {
-
         private readonly Orquestador orquestador;
+        private readonly ILogger<RevisionesController> logger;
 
-        public RevisionesController(Orquestador orquestador)
+        public RevisionesController(Orquestador orquestador, ILogger<RevisionesController> logger)
         {
             this.orquestador = orquestador;
+            this.logger = logger;
         }
 
+        // Responde al instante con el id (202) y procesa en segundo plano:
+        // el front consulta GET /{id} cada segundo para mostrar el avance de los agentes.
         [HttpPost]
         public async Task<IActionResult> Crear(SolicitudRevision solicitud)
         {
             try
             {
-                var revision = await orquestador.Revisar(solicitud.Codigo, solicitud.Autor, solicitud.Lenguaje);
-                return Ok(revision);
+                var revision = await orquestador.CrearRevision(solicitud.Codigo, solicitud.Autor, solicitud.Lenguaje);
+                _ = Task.Run(async () =>
+                {
+                    try { await orquestador.ProcesarRevision(revision.Id); }
+                    catch (Exception ex) { logger.LogError(ex, "Error procesando la revisión {Id}", revision.Id); }
+                });
+                return Accepted(new { id = revision.Id });
             }
             catch (ArgumentException ex)
             {
@@ -56,10 +63,9 @@ namespace Revisor.ServicioWeb.Controllers
             {
                 return Ok(await orquestador.Decidir(id, aprobado, d.Revisor, d.Comentario));
             }
-            catch (KeyNotFoundException) { return NotFound(); }                                // 404
-            catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }   // 400
+            catch (KeyNotFoundException) { return NotFound(); }                                   // 404
+            catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }       // 400
             catch (InvalidOperationException ex) { return Conflict(new { error = ex.Message }); } // 409: estado no permite
         }
-
     }
 }

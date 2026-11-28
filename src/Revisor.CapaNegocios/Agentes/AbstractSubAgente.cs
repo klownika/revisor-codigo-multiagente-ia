@@ -10,6 +10,10 @@ namespace Revisor.CapaNegocios.Agentes
     public abstract class AbstractSubAgente
     {
         public abstract string Nombre { get; }
+
+        public abstract List<Hallazgo> AnalisisDeterminista(string codigo);
+
         public abstract Task<EjecucionAgente> Revisar(string codigo, CancellationToken ct);
     }
 }
+

@@ -1,11 +1,11 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Net.Http.Json;
-using System.Text;
 using System.Text.Json;
 
 namespace Revisor.CapaDatos.Llm
 {
+    // Adaptador PRINCIPAL: API REST de Google Gemini (generateContent), sin librerías extra.
     public class GeminiLlm : AbstractLlm
     {
         private static readonly HttpClient http = new();
@@ -17,6 +17,8 @@ namespace Revisor.CapaDatos.Llm
             this.apiKey = apiKey;
             this.modelo = modelo;
         }
+
+        public override string Nombre => "Gemini";
 
         public override async Task<RespuestaLlm> Completar(string instruccionSistema, string contenidoUsuario, CancellationToken ct)
         {
@@ -34,7 +36,8 @@ namespace Revisor.CapaDatos.Llm
             using var respuesta = await http.SendAsync(peticion, ct);
             var json = await respuesta.Content.ReadAsStringAsync(ct);
             if (!respuesta.IsSuccessStatusCode)
-                throw new HttpRequestException($"Gemini respondió {(int)respuesta.StatusCode}: {json}");
+                // Mensaje CORTO (sin el cuerpo, que puede traer datos internos); el código HTTP decide si se reintenta
+                throw new HttpRequestException($"Gemini respondió HTTP {(int)respuesta.StatusCode}.", null, respuesta.StatusCode);
 
             using var doc = JsonDocument.Parse(json);
             var texto = doc.RootElement.GetProperty("candidates")[0]
@@ -42,7 +45,7 @@ namespace Revisor.CapaDatos.Llm
             var tokens = doc.RootElement.TryGetProperty("usageMetadata", out var uso) &&
                          uso.TryGetProperty("totalTokenCount", out var total) ? total.GetInt32() : 0;
 
-            return new RespuestaLlm(texto, tokens);
+            return new RespuestaLlm(texto, tokens, Nombre);
         }
     }
 }

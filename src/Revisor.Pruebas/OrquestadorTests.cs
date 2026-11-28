@@ -3,119 +3,122 @@ using Revisor.CapaDatos.Llm;
 using Revisor.CapaDatos.Persistencia;
 using Revisor.CapaNegocios;
 using Revisor.CapaNegocios.Agentes;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Revisor.Pruebas
 {
-    // ---- Subagentes falsos, solo para probar el orquestador ----
-    class AgenteQueFalla : AbstractSubAgente
-    {
-        public override string Nombre => "Roto";
-        public override Task<EjecucionAgente> Revisar(string codigo, CancellationToken ct) =>
-            throw new InvalidOperationException("boom");
-    }
-
-    class AgenteLento : AbstractSubAgente
-    {
-        public override string Nombre => "Lento";
-        public override async Task<EjecucionAgente> Revisar(string codigo, CancellationToken ct)
-        {
-            await Task.Delay(TimeSpan.FromSeconds(10), ct);   // se cancela por el timeout
-            return new EjecucionAgente { Agente = Nombre, Estado = EstadoAgente.Ok };
-        }
-    }
-
     [TestClass]
     public class OrquestadorTests
     {
         private const string CodigoConProblema = "string password = \"1234\";";
 
-        private static Orquestador Crear(List<AbstractSubAgente> agentes, int segundos = 5, int reintentos = 0) =>
-            new Orquestador(agentes, new DAOMemoria(), 20000, segundos, reintentos);
-
-        private static List<AbstractSubAgente> TresAgentesFalsos()
+        // Arma el sistema completo como Program.cs, pero con un LLM y un DAO de prueba
+        private static Orquestador Crear(AbstractLlm? llm = null)
         {
-            var llm = new FakeLlm(demora: TimeSpan.Zero);
-            return new() { new AgenteCalidad(llm), new AgenteSeguridad(llm), new AgentePruebas(llm) };
+            llm ??= new FakeLlm(demora: TimeSpan.Zero);
+            var subagentes = FabricaSubAgentes.Crear(llm, NullLogger.Instance, TimeSpan.FromSeconds(5), reintentos: 0);
+            return new Orquestador(subagentes, new AgentePrincipal(llm, TimeSpan.FromSeconds(5)), new DAOMemoria(), 20000);
         }
 
         [TestMethod]
-        public async Task FlujoFeliz_TresAgentesOk_EsperaAprobacion()
+        public async Task FlujoFeliz_ConPlanSintesisYTresAgentes()
         {
-            var revision = await Crear(TresAgentesFalsos()).Revisar(CodigoConProblema, "ana", "csharp");
-
-            Assert.AreEqual("EsperandoAprobacion", revision.Estado);
-            Assert.AreEqual(3, revision.Ejecuciones.Count);
-            Assert.IsTrue(revision.Ejecuciones.All(e => e.Estado == EstadoAgente.Ok));
-            Assert.AreEqual("fail", revision.Veredicto);   // el password en el código es severidad Alta
+            var r = await Crear().Revisar(CodigoConProblema, "ana");
+            Assert.AreEqual("EsperandoAprobacion", r.Estado);
+            Assert.AreEqual(3, r.Plan!.Subagentes.Count);
+            Assert.IsTrue(r.Ejecuciones.All(e => e.Estado == EstadoAgente.Ok));
+            Assert.AreEqual("fail", r.Veredicto);             // el password en el código es severidad Alta
+            Assert.IsFalse(string.IsNullOrWhiteSpace(r.Sintesis));
         }
 
         [TestMethod]
-        public async Task UnAgenteFalla_LosOtrosSiguen()
+        public async Task PlanSinSeguridad_ElAgentePrincipalLaAgrega()
         {
-            var agentes = TresAgentesFalsos();
-            agentes.Add(new AgenteQueFalla());
-
-            var revision = await Crear(agentes).Revisar(CodigoConProblema, "ana", "csharp");
-
-            Assert.AreEqual("EsperandoAprobacion", revision.Estado);
-            Assert.AreEqual(1, revision.Ejecuciones.Count(e => e.Estado == EstadoAgente.Fallido));
+            var r = await Crear(new LlmGuionado("""{"subagentes":["Calidad"],"motivo":"x"}""")).Revisar("int Sumar(int a, int b) => a + b;", "ana");
+            CollectionAssert.Contains(r.Plan!.Subagentes, "Seguridad");
+            CollectionAssert.Contains(r.Plan.Omitidos, "Pruebas");
+            Assert.AreEqual(EstadoAgente.Omitido, r.Ejecuciones.Single(e => e.Agente == "Pruebas").Estado);
         }
 
         [TestMethod]
-        public async Task TodosFallan_RevisionFallida()
+        public async Task SiElRegexDeUnAgenteEncuentraAlgo_ElPlanNoPuedeOmitirlo()
         {
-            var agentes = new List<AbstractSubAgente> { new AgenteQueFalla(), new AgenteQueFalla() };
-
-            var revision = await Crear(agentes).Revisar(CodigoConProblema, "ana", "csharp");
-
-            Assert.AreEqual("Fallida", revision.Estado);
+            var r = await Crear(new LlmGuionado("""{"subagentes":["Calidad","Seguridad"],"motivo":"x"}""")).Revisar("double d = new Random().NextDouble();", "ana");
+            CollectionAssert.Contains(r.Plan!.Subagentes, "Pruebas");
+            Assert.AreEqual("fail", r.Veredicto);             // ALEATORIO_NO_DETERMINISTA es Alta
         }
 
         [TestMethod]
-        public async Task Reintentos_SeIntentaVariasVeces()
+        public async Task TodosLosLlmCaidos_UsaRespaldosYElRegexLlegaAlHumano()
         {
-            var agentes = new List<AbstractSubAgente> { new AgenteQueFalla() };
-
-            var revision = await Crear(agentes, reintentos: 2).Revisar(CodigoConProblema, "ana", "csharp");
-
-            Assert.AreEqual(3, revision.Ejecuciones[0].Intentos);   // 1 intento + 2 reintentos
+            var r = await Crear(new LlmQueFalla()).Revisar(CodigoConProblema, "ana");
+            Assert.AreEqual("Respaldo", r.Plan!.Origen);
+            Assert.AreEqual("EsperandoAprobacion", r.Estado);  // hay un secreto: el humano debe verlo
+            Assert.AreEqual("fail", r.Veredicto);
+            StringAssert.Contains(r.Sintesis, "Resumen automático");
         }
 
         [TestMethod]
-        public async Task AgenteLento_TiempoAgotado()
+        public async Task Pipeline_RegistraLasSieteEtapasEnOrden()
         {
-            var agentes = new List<AbstractSubAgente> { new AgenteLento() };
+            var orquestador = Crear();
+            var r = await orquestador.Revisar(CodigoConProblema, "ana");
+            CollectionAssert.AreEqual(orquestador.EtapasPipeline, r.Etapas.Select(e => e.Filtro).ToList());
+            Assert.AreEqual(7, r.Etapas.Count);
+            Assert.IsTrue(r.Etapas.All(e => e.Ok));
+        }
 
-            var revision = await Crear(agentes, segundos: 1).Revisar(CodigoConProblema, "ana", "csharp");
+        [TestMethod]
+        public void Consolidador_QuitaDuplicados_GanaLaMasSevera_YCorrigeLineas()
+        {
+            var ejecuciones = new List<EjecucionAgente>
+            {
+                new() { Estado = EstadoAgente.Ok, Hallazgos = { new Hallazgo { Linea = 3, Regla = "X", Severidad = Severidad.Baja } } },
+                new() { Estado = EstadoAgente.Ok, Hallazgos = { new Hallazgo { Linea = 3, Regla = "x", Severidad = Severidad.Alta },
+                                                                 new Hallazgo { Linea = 999, Regla = "Y", Severidad = Severidad.Info } } },
+            };
+            var (finales, veredicto) = Consolidador.Consolidar(ejecuciones, totalLineas: 10);
+            Assert.AreEqual(2, finales.Count);
+            Assert.AreEqual(Severidad.Alta, finales[0].Severidad);
+            Assert.IsNull(finales[1].Linea);                  // la línea 999 no existe
+            Assert.AreEqual("fail", veredicto);
+        }
 
-            Assert.AreEqual(EstadoAgente.TiempoAgotado, revision.Ejecuciones[0].Estado);
+        [TestMethod]
+        public void Consolidador_SinGravesYUnAgenteCaido_EsIncompleto()
+        {
+            var ejecuciones = new List<EjecucionAgente> { new() { Estado = EstadoAgente.Ok }, new() { Estado = EstadoAgente.TiempoAgotado } };
+            Assert.AreEqual("incompleto", Consolidador.Consolidar(ejecuciones, 10).Veredicto);
         }
 
         [TestMethod]
         public async Task CodigoVacio_LanzaArgumentException()
         {
-            await Assert.ThrowsExactlyAsync<ArgumentException>(
-                () => Crear(TresAgentesFalsos()).Revisar("   ", "ana", "csharp"));
+            await Assert.ThrowsExactlyAsync<ArgumentException>(() => Crear().Revisar("   ", "ana"));
+        }
+
+        [TestMethod]
+        public void UnSoloSubagente_NoSePermite()
+        {
+            var llm = new FakeLlm();
+            Assert.ThrowsExactly<ArgumentException>(() =>
+                new Orquestador(new List<AbstractSubAgente> { new AgenteLento() }, new AgentePrincipal(llm, TimeSpan.FromSeconds(1)), new DAOMemoria(), 20000));
         }
 
         [TestMethod]
         public async Task NoPuedeAprobarSuPropioCodigo()
         {
-            var orquestador = Crear(TresAgentesFalsos());
-            var revision = await orquestador.Revisar(CodigoConProblema, "ana", "csharp");
-
-            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
-                () => orquestador.Decidir(revision.Id, true, "ana", null));
+            var orquestador = Crear();
+            var revision = await orquestador.Revisar(CodigoConProblema, "ana");
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => orquestador.Decidir(revision.Id, true, "ana", null));
         }
 
         [TestMethod]
         public async Task OtroRevisorPuedeAprobar()
         {
-            var orquestador = Crear(TresAgentesFalsos());
-            var revision = await orquestador.Revisar(CodigoConProblema, "ana", "csharp");
-
+            var orquestador = Crear();
+            var revision = await orquestador.Revisar(CodigoConProblema, "ana");
             var decidida = await orquestador.Decidir(revision.Id, true, "luis", "ok");
-
             Assert.AreEqual("Completada", decidida.Estado);
         }
     }

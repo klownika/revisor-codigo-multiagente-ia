@@ -19,7 +19,11 @@ namespace Revisor.CapaNegocios.Agentes
 
         // Cada subagente hijo (Seguridad, Calidad, Pruebas) define qué archivo .txt usar y qué reglas Regex correr.
         protected abstract string ArchivoPrompt { get; }
+
         protected abstract List<Hallazgo> UsarHerramienta(string codigo);
+
+        // Solo el regex (lo usa el Orquestador antes de planificar y los decoradores si el LLM falla)
+        public override List<Hallazgo> AnalisisDeterminista(string codigo) => UsarHerramienta(codigo);
 
         public override async Task<EjecucionAgente> Revisar(string codigo, CancellationToken ct)
         {
@@ -38,6 +42,7 @@ namespace Revisor.CapaNegocios.Agentes
                 Agente = Nombre,
                 Estado = EstadoAgente.Ok,
                 Tokens = respuesta.Tokens,
+                ProveedorLlm = respuesta.Proveedor,   // Quién responde(Gemini o Groq)
                 RespuestaCruda = respuesta.Contenido,
                 Hallazgos = hallazgosHerramienta.Concat(hallazgosLlm).ToList()
             };
