@@ -1,0 +1,30 @@
+version: '3.8'
+
+services:
+  # 1. El Servicio Web de .NET
+  revisor-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: revisor_api_container
+    ports:
+      - "5000:8080"
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - ConnectionStrings__MongoConnection=mongodb://mongo-db:27017
+      - Gemini__ApiKey=${GEMINI_API_KEY}
+      - Mongo__Conexion=mongodb://mongo-db:27017
+    depends_on:
+      - mongo-db
+
+  # 2. Base de datos MongoDB
+  mongo-db:
+    image: mongo:latest
+    container_name: revisor_mongo_container
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+
+volumes:
+  mongo_data:
